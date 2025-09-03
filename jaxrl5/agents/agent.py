@@ -10,15 +10,15 @@ from jaxrl5.types import PRNGKey
 
 
 @partial(jax.jit, static_argnames="apply_fn")
-def _sample_actions(rng, apply_fn, params, observations: np.ndarray) -> np.ndarray:
+def _sample_actions(rng, apply_fn, params, observations: np.ndarray, log_std_min) -> np.ndarray:
     key, rng = jax.random.split(rng)
-    dist = apply_fn({"params": params}, observations)
+    dist, _, _= apply_fn({"params": params}, observations, log_std_min=log_std_min)
     return dist.sample(seed=key), rng
 
 
 @partial(jax.jit, static_argnames="apply_fn")
-def _eval_actions(apply_fn, params, observations: np.ndarray) -> np.ndarray:
-    dist = apply_fn({"params": params}, observations)
+def _eval_actions(apply_fn, params, observations: np.ndarray, log_std_min) -> np.ndarray:
+    dist, _, _ = apply_fn({"params": params}, observations, log_std_min=log_std_min)
     return dist.mode()
 
 
@@ -27,11 +27,11 @@ class Agent(struct.PyTreeNode):
     rng: PRNGKey
 
     def eval_actions(self, observations: np.ndarray) -> np.ndarray:
-        actions = _eval_actions(self.actor.apply_fn, self.actor.params, observations)
+        actions = _eval_actions(self.actor.apply_fn, self.actor.params, observations, log_std_min=self.log_std_min)
         return np.asarray(actions), self.replace(rng=self.rng)
 
     def sample_actions(self, observations: np.ndarray) -> np.ndarray:
         actions, new_rng = _sample_actions(
-            self.rng, self.actor.apply_fn, self.actor.params, observations
+            self.rng, self.actor.apply_fn, self.actor.params, observations, log_std_min=self.log_std_min
         )
         return np.asarray(actions), self.replace(rng=new_rng)

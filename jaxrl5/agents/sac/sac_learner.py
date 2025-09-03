@@ -29,6 +29,7 @@ class SACLearner(Agent):
         pytree_node=False
     )  # See M in RedQ https://arxiv.org/abs/2101.05982
     backup_entropy: bool = struct.field(pytree_node=False)
+    log_std_min: float
 
     @classmethod
     def create(
@@ -49,6 +50,7 @@ class SACLearner(Agent):
         target_entropy: Optional[float] = None,
         init_temperature: float = 1.0,
         backup_entropy: bool = True,
+        log_std_min: float = -20.0,
     ):
         """
         An implementation of the version of Soft-Actor-Critic described in https://arxiv.org/abs/1812.05905
@@ -115,6 +117,7 @@ class SACLearner(Agent):
             num_qs=num_qs,
             num_min_qs=num_min_qs,
             backup_entropy=backup_entropy,
+            log_std_min=log_std_min,
         )
 
     def update_actor(self, batch: DatasetDict) -> Tuple[Agent, Dict[str, float]]:
@@ -122,7 +125,7 @@ class SACLearner(Agent):
         key2, rng = jax.random.split(rng)
 
         def actor_loss_fn(actor_params) -> Tuple[jnp.ndarray, Dict[str, float]]:
-            dist = self.actor.apply_fn({"params": actor_params}, batch["observations"])
+            dist, log_stds, means = self.actor.apply_fn({"params": actor_params}, batch["observations"], log_std_min=self.log_std_min)
             actions = dist.sample(seed=key)
             log_probs = dist.log_prob(actions)
             qs = self.critic.apply_fn(
@@ -135,8 +138,10 @@ class SACLearner(Agent):
             q = qs.mean(axis=0)
             actor_loss = (
                 log_probs * self.temp.apply_fn({"params": self.temp.params}) - q
-            ).mean()
-            return actor_loss, {"actor_loss": actor_loss, "entropy": -log_probs.mean()}
+            ).mean() #+ 0.01*jnp.sum(means**2, axis=-1).mean()
+            # NOTE: this entropy calculation is WRONG!
+            return actor_loss, {"actor_loss": actor_loss, "entropy": -log_probs.mean(),
+                                "std_mean": jnp.mean(jnp.exp(log_stds)), "mean_min": jnp.min(means), "mean_max": jnp.max(means)}
 
         grads, actor_info = jax.grad(actor_loss_fn, has_aux=True)(self.actor.params)
         actor = self.actor.apply_gradients(grads=grads)
@@ -159,8 +164,8 @@ class SACLearner(Agent):
 
     def update_critic(self, batch: DatasetDict) -> Tuple[TrainState, Dict[str, float]]:
 
-        dist = self.actor.apply_fn(
-            {"params": self.actor.params}, batch["next_observations"]
+        dist, _, _ = self.actor.apply_fn(
+            {"params": self.actor.params}, batch["next_observations"], log_std_min=self.log_std_min
         )
 
         rng = self.rng
@@ -219,7 +224,7 @@ class SACLearner(Agent):
         return self.replace(critic=critic, target_critic=target_critic, rng=rng), info
 
     @partial(jax.jit, static_argnames="utd_ratio")
-    def update(self, batch: DatasetDict, utd_ratio: int=1):
+    def update(self, batch: DatasetDict, utd_ratio: int=1, use_gage: bool=False):
 
         new_agent = self
         for i in range(utd_ratio):
@@ -233,6 +238,12 @@ class SACLearner(Agent):
             new_agent, critic_info = new_agent.update_critic(mini_batch)
 
         new_agent, actor_info = new_agent.update_actor(mini_batch)
-        new_agent, temp_info = new_agent.update_temperature(actor_info["entropy"])
+        if not use_gage:
+            new_agent, temp_info = new_agent.update_temperature(actor_info["entropy"])
+        else:
+            temp_info = {
+                "temperature": 0.0,
+                "temperature_loss": 0.0,
+            }
 
         return new_agent, {**actor_info, **critic_info, **temp_info}

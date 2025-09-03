@@ -39,12 +39,24 @@ flags.DEFINE_boolean("wandb", True, "Use wandb")
 flags.DEFINE_boolean("no_reset_env", False, "Turn off environment resets")
 flags.DEFINE_boolean("save_video", False, "Save videos during evaluation.")
 flags.DEFINE_integer("utd_ratio", 1, "Update to data ratio.")
+flags.DEFINE_float("scale_max_return", 0.0, "Optimal return estimation scale relative to MaxEntDP.")
+flags.DEFINE_float("gage_init_std", 0.0, "Sigma0 for gage.")
+flags.DEFINE_boolean("use_gage", False, "Use gage")
 config_flags.DEFINE_config_file(
     "config",
     "configs/score_matching_config.py",
     "File path to the training hyperparameter configuration.",
     lock_config=False,
 )
+
+max_returns = {
+    "Humanoid-v3": 5000.0,
+    "Ant-v3": 5500.0,
+    "Walker2d-v3": 4800.0,
+    "HalfCheetah-v3": 11000.0,
+    "Hopper-v3": 3600.0,
+    "Swimmer-v3": 90.0,
+}
 
 
 def main(_):
@@ -54,6 +66,9 @@ def main(_):
         else:
             wandb.init(project=FLAGS.project_name)
         wandb.config.update(FLAGS)
+
+    if FLAGS.use_gage:
+        FLAGS.config.init_temperature = 0.0
 
     # suite, task = FLAGS.env_name.split('_')
     # env = dmc2gym.make(domain_name=suite, task_name=task, seed=1)
@@ -88,6 +103,11 @@ def main(_):
 
     observation, done = env.reset(), False
 
+    # gage
+    goal_achievement = 0.0
+    max_return = FLAGS.scale_max_return * max_returns[FLAGS.env_name]
+    if FLAGS.use_gage:
+        agent = agent.replace(log_std_min = np.log(FLAGS.gage_init_std * (1-goal_achievement)))
 
     for i in tqdm.tqdm(
         range(1, FLAGS.max_steps + 1), smoothing=0.1, disable=not FLAGS.tqdm
@@ -118,6 +138,9 @@ def main(_):
         observation = next_observation
 
         if done:
+            goal_achievement = min(0.95*goal_achievement + 0.05*info["episode"]["r"]/max_return, 0.99)
+            if FLAGS.use_gage:
+                agent = agent.replace(log_std_min = np.log(FLAGS.gage_init_std * (1-goal_achievement)))
             if not FLAGS.no_reset_env:
                 observation, done = env.reset(), False
 
@@ -136,7 +159,7 @@ def main(_):
 
         if i >= FLAGS.start_training:
             batch = replay_buffer.sample(FLAGS.batch_size * FLAGS.utd_ratio)
-            agent, update_info = agent.update(batch)
+            agent, update_info = agent.update(batch, FLAGS.use_gage)
 
 
             if FLAGS.wandb and i % FLAGS.log_interval == 0:
